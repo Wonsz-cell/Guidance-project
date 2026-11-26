@@ -2,6 +2,16 @@
 #include <math.h>
 #include <ESP32Servo.h>
 #include "TrajectoryFollowing.h"
+#include "Telemetry.h"
+#include <WiFi.h>
+#include <ArduinoOTA.h>
+#include "esp_system.h"
+
+RTC_NOINIT_ATTR uint32_t serviceFlag;
+const uint32_t SERVICE_MAGIC = 0xA5C3F00D;
+
+
+const uint8_t odbiornikMAC[6] = { 0x84,0x1F,0xE8,0x47,0x01,0x1C };
 
 // ======================= USTAWIENIA DO ZMIANY (TU) =======================
 // Tryb jazdy po starcie. Zmiana wymaga ponownego wgrania kodu (brak komend przez Serial).
@@ -14,7 +24,7 @@ const Mode START_MODE = Mode::Straight;
 
 // true  = wypisuj dane na Serial (debug przy kablu)
 // false = nic nie wypisuj i w ogóle nie inicjalizuj Serial (jazda bez dostępu do Serial)
-#define SERIAL_OUTPUT true
+#define SERIAL_OUTPUT false
 
 #if SERIAL_OUTPUT
   #define LOG_BEGIN(baud)  Serial.begin(baud)
@@ -49,16 +59,17 @@ const Mode START_MODE = Mode::Straight;
 // --- Serwo ---
 #define SERVO_PIN         12
 #define SERVO_CENTER      90.0f
-#define MAX_SERVO_DEV     30.0f
+#define MAX_SERVO_DEV     45.0f
 // +1 / -1: znak skrętu. Dodatni yaw (obrót w lewo) => serwo > 90 gdy STEER_SIGN = +1.
 // Sprawdź na stole, w którą stronę skręcają koła, i w razie potrzeby zmień na -1.
-#define STEER_SIGN        1.0f
+#define STEER_SIGN        -1.0f
 
 Servo servo;
 
-float magOffset[3] = {-10.00f, 174.00f, 114.00f};
-float magScale[3]  = {0.9729f, 1.1444f, 0.9105f};
-float gyroBias[3]  = {0, 0, 0};      // °/s
+float magNormRef = 0.0f;   // |M| po kalibracji
+float magOffset[3] = {151.0f, 45.0f, 160.0f};
+float magScale[3]  = {1.0f, 1.02f, 1.01f};
+float gyroBias[3]  = {-1.98, 1.17, -0.48};      // °/s
 
 const float DEG2RAD = 0.017453292f;
 const float RAD2DEG = 57.29578f;
@@ -82,7 +93,7 @@ Mode actualMode = Mode::Idle;
 bool armed = false;                  // true po zbieżności filtru
 
 // Tryb Straight: regulator P kursu
-float kP = 0.2f;                     // [deg serwa / deg błędu]
+float kP = 3.0f;                     // [deg serwa / deg błędu]
 float setPoint = 0.0f;               // zadany kurs [deg]; ustawiany przy wejściu w tryb
 float output = 0.0f;
 
@@ -96,8 +107,8 @@ TrajectoryConfig trajectoryConfig = {
     0.5f,           // K_heading [1/s]
     5.0f,           // K_yawRate [deg serwa / (rad/s)]
 
-    0.30f,          // wheelbase [m]  <-- USTAW rzeczywisty rozstaw osi (0 = wyłącza feedforward)
-    1.0f,           // servoDegPerWheelDeg (przełożenie serwo -> koła)
+    0.076f,          // wheelbase [m]  <-- USTAW rzeczywisty rozstaw osi (0 = wyłącza feedforward)
+    0.78f,           // servoDegPerWheelDeg (przełożenie serwo -> koła)
     STEER_SIGN,     // steerSign
 
     SERVO_CENTER,   // servoCenter
@@ -232,11 +243,14 @@ void calibrateMag() {
     avg += r[i];
   }
   avg /= 3.0f;
+  magNormRef = avg;
   for (int i = 0; i < 3; i++) magScale[i] = (r[i] > 1.0f) ? avg / r[i] : 1.0f;   // soft-iron (uproszczone)
 
   LOGLN("Gotowe. Mozesz wkleic te wartosci na stale i ustawic MAG_CAL_AT_BOOT 0:");
   LOGF("float magOffset[3] = {%.2ff, %.2ff, %.2ff};\n", magOffset[0], magOffset[1], magOffset[2]);
   LOGF("float magScale[3]  = {%.4ff, %.4ff, %.4ff};\n", magScale[0], magScale[1], magScale[2]);
+  LOGF("float magNormRef = %.1ff;\n", magNormRef);
+  telemetrySend({magOffset[0], magOffset[1], magOffset[2], magScale[0], magScale[1], magScale[2], magNormRef});
 }
 
 // ======================= MADGWICK =======================
@@ -303,8 +317,8 @@ void madgwickUpdate(float gx, float gy, float gz, float ax, float ay, float az,
     // UWAGA: nazwy _2bx/_2bz oznaczają 2*bx i 2*bz (tak zakładają funkcja błędu i jakobian poniżej).
     // W oryginalnym kodzie referencyjnym brakowało tu czynnika 2, przez co błąd magnetometru
     // nie zerował się w prawdziwej orientacji (sprawdzone numerycznie).
-    float _2bx = 2.0f * sqrtf(hx * hx + hy * hy);
-    float _2bz = 2.0f * (-_2q0mx * q2 + _2q0my * q1 + mz * q0q0 + _2q1mx * q3 - mz * q1q1 + _2q2 * my * q3 - mz * q2q2 + mz * q3q3);
+    float _2bx = sqrtf(hx * hx + hy * hy);
+    float _2bz = (-_2q0mx * q2 + _2q0my * q1 + mz * q0q0 + _2q1mx * q3 - mz * q1q1 + _2q2 * my * q3 - mz * q2q2 + mz * q3q3);
     float _4bx = 2.0f * _2bx;
     float _4bz = 2.0f * _2bz;
 
@@ -372,6 +386,9 @@ void controlStep(float dt) {
       float err = wrap180(setPoint - yaw);                     // zawinięty błąd kursu
       output = clampf(err * kP, -MAX_SERVO_DEV, MAX_SERVO_DEV);
       setServoAngle(SERVO_CENTER + STEER_SIGN * output);
+      lastResult.headingReference = setPoint;
+      lastResult.headingError     = err;
+      lastResult.servoCommand     = SERVO_CENTER + STEER_SIGN * output;
       break;
     }
 
@@ -383,9 +400,40 @@ void controlStep(float dt) {
   }
 }
 
+void enterServiceMode() {            // wywołaj z loop()
+  serviceFlag = SERVICE_MAGIC;
+  setServoAngle(SERVO_CENTER);
+  delay(50);
+  ESP.restart();
+}
+
+void runServiceMode() {              // nie wraca
+  servo.attach(SERVO_PIN, 1000, 2000);
+  setServoAngle(SERVO_CENTER);
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP("car-ota", "zmien_haslo", 1);   // SSID, hasło (min. 8 znaków), kanał 1
+  ArduinoOTA.setPassword("zmien_haslo");
+
+  uint32_t t0 = millis();
+  bool started = false;
+  ArduinoOTA.onStart([&]() { started = true; });
+  ArduinoOTA.onError([&](ota_error_t e) { started = false; t0 = millis(); });  // po błędzie liczymy timeout od nowa
+  ArduinoOTA.begin();
+
+  for (;;) {
+    ArduinoOTA.handle();
+    if (!started && millis() - t0 > 300000) ESP.restart();
+    delay(2);
+  }
+}
+
 // ======================= SETUP / LOOP =======================
 void setup() {
   LOG_BEGIN(115200);
+  bool service = (esp_reset_reason() == ESP_RST_SW) && (serviceFlag == SERVICE_MAGIC);
+  serviceFlag = 0;
+  if (service) runServiceMode();
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(400000);
   delay(200);
@@ -404,11 +452,15 @@ void setup() {
   // --- QMC5883P ---
   LOGF("QMC ID (rej. 0x00): 0x%02X  (oczekiwane 0x80)\n", readReg(QMC_ADDR, 0x00));
   writeReg(QMC_ADDR, 0x0B, 0x80);  delay(10);    // soft reset
-  writeReg(QMC_ADDR, 0x0B, 0x02);
-  writeReg(QMC_ADDR, 0x0A, 0xCD);                // tryb ciągły, 200 Hz, OSR 8
+  writeReg(QMC_ADDR, 0x29, 0x06);                // definicja znaków osi X/Y/Z
+  writeReg(QMC_ADDR, 0x0B, 0x08);                // zakres ±8 G, Set/Reset ON
+  writeReg(QMC_ADDR, 0x0A, 0xCD);                // tryb normalny, 200 Hz, OSR 8
   delay(50);
 
-  calibrateGyro();
+  if (!telemetryBegin(odbiornikMAC)) LOGLN("ESP-NOW init failed");
+  LOGF("Start. Tryb startowy: %d\n", (int)START_MODE);
+
+  //calibrateGyro();
 #if MAG_CAL_AT_BOOT && !DEBUG_MAG_AXES
   calibrateMag();
 #elif DEBUG_MAG_AXES
@@ -421,7 +473,7 @@ void setup() {
 
   bootMs = millis();
   lastMicros = micros();
-  LOGF("Start. Tryb startowy: %d\n", (int)START_MODE);
+  
 }
 
 void loop() {
@@ -449,6 +501,7 @@ void loop() {
     magValid = false;                            // magnetometr zamilkł -> filtr 6DOF
   }
 
+
 #if DEBUG_MAG_AXES
   if (millis() - lastPrintMs >= 200) {
     lastPrintMs = millis();
@@ -457,6 +510,8 @@ void loop() {
     float c  = (an > 0 && mn > 0) ? (ax*mx + ay*my + az*mz) / (an * mn) : 0;
     LOGF("A[g]: %6.2f %6.2f %6.2f | M: %8.1f %8.1f %8.1f | |M|: %7.1f | cos(A,M): %5.2f\n",
                   ax, ay, az, mx, my, mz, mn, c);
+
+    telemetrySend({ax, ay, az, mx, my, mz, mn, c});
   }
   return;
 #endif
@@ -469,6 +524,7 @@ void loop() {
 
   getEuler(roll, pitch, yaw);                    // w KAŻDEJ iteracji, tuż po filtrze
 
+  
   // --- Uzbrojenie po zbieżności filtru ---
   if (!armed && (millis() - bootMs >= START_MS)) {
     armed = true;
@@ -477,6 +533,35 @@ void loop() {
 
   // --- Regulator (świeży yaw i gz, ten sam dt co filtr) ---
   controlStep(dt);
+
+  static unsigned long t = 0;
+  if (millis() - t >= 100) {
+    t = millis();
+    telemetrySend({yaw, lastResult.headingReference, lastResult.servoCommand, (float)(int)actualMode});   // dowolne floaty
+    //telemetrySend({magOffset[0], magOffset[1], magOffset[2], magScale[0], magScale[1], magScale[2], magNormRef, yaw, lastResult.headingReference});
+  }
+
+    // --- Komenda zmiany trybu z odbiornika: jedna liczba 0..3 ---
+  float cmd[8] = {};
+  uint8_t n = telemetryGet(cmd, 8);
+  if (n == 1 && armed) {
+    int m = (int)lroundf(cmd[0]);
+    if (m == 99 && actualMode == Mode::Idle) {
+      enterServiceMode();                    // OTA tylko ze stanu Idle
+    } else if (m > 0 && m <= 4 && m != (int)actualMode) {
+      setMode(static_cast<Mode>(m - 1));
+    }
+  }
+  else if (n >= 6) 
+  {
+    magOffset[0] = cmd[0]; 
+    magOffset[1] = cmd[1]; 
+    magOffset[2] = cmd[2]; 
+    magScale[0] = cmd[3]; 
+    magScale[1] = cmd[4]; 
+    magScale[2] = cmd[5]; 
+  }
+
 
 #if SERIAL_OUTPUT
   // --- Telemetria (rzadko, jedna linia) ---
