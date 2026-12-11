@@ -19,3 +19,8 @@ inline bool telemetrySend(std::initializer_list<float> v) {
 // Jeśli od ostatniego wywołania przyszła nowa ramka: kopiuje floaty do out
 // i zwraca ich liczbę. Jeśli nie ma nowych danych, zwraca 0.
 uint8_t telemetryGet(float* out, uint8_t maxCount);
+
+// Surowe bajty: len musi być wielokrotnością 4 i <= 248.
+bool telemetrySendBytes(const void* data, uint8_t len);
+// Jak telemetryGet, ale w bajtach. Zwraca długość ramki albo 0.
+uint8_t telemetryGetBytes(void* out, uint8_t maxBytes);

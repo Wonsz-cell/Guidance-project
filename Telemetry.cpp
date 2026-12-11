@@ -66,3 +66,20 @@ uint8_t telemetryGet(float* out, uint8_t maxCount) {
   portEXIT_CRITICAL(&mux);
   return n;
 }
+
+bool telemetrySendBytes(const void* data, uint8_t len) {
+  if (len == 0 || len > MAX_FLOATS * 4 || len % 4 != 0) return false;
+  return esp_now_send(peerAddr, (const uint8_t*)data, len) == ESP_OK;
+}
+
+uint8_t telemetryGetBytes(void* out, uint8_t maxBytes) {
+  uint8_t n = 0;
+  portENTER_CRITICAL(&mux);
+  if (rxNew) {
+    n = (rxCount * 4 < maxBytes) ? rxCount * 4 : maxBytes;
+    memcpy(out, rxValues, n);
+    rxNew = false;
+  }
+  portEXIT_CRITICAL(&mux);
+  return n;
+}
